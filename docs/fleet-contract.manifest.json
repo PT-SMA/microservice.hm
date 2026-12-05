@@ -1,10 +1,10 @@
 {
   "contract": "fleet",
-  "contractVersion": "1.9.0",
+  "contractVersion": "1.10.0",
   "normalize": "verbatim",
   "document": {
     "path": "docs/FLEET_CONTRACT.md",
-    "sha256": "sha256:b8a35474740b08b40000c91f79a13f489afa9ac9a749a42084c3c316c0aaf3ff"
+    "sha256": "sha256:197ee83362c80555b2382de07f9dd42e7d3539250f46b9d6be1765e8c29f51bd"
   },
   "mirrors": [
     "geofencer",
