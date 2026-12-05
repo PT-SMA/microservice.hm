@@ -1,6 +1,6 @@
 # Fleet wire contract
 
-<!-- fleet-contract:version 1.9.0 -->
+<!-- fleet-contract:version 1.10.0 -->
 
 The single source of truth for every wire surface between the five services that carry a vehicle's data from the cab to the Platform: GPS fixes, hour-meter readings, geofence crossings, event logs, sessions, cycles, master data and the commands that flow back.
 
@@ -885,7 +885,8 @@ These rules were learned in the field, mostly on links where packets vanish inst
 - **The unit owns `status` until the event that set it is acknowledged.** A breakdown recorded offline is something the Platform does not know yet, so a status pull on reconnect must not overwrite it. The veto is narrow and lifts as soon as the event log drains.
 - **A breakdown is judged by what the unit is doing, not by the payload's age.** The tracker flips `mine_equipments.status` to `Breakdown` for a breakdown-typed log unless a newer event has already moved the unit on (`EventLogUtil (handleBreakdownEvent, supersededByNewerEvent)`). There is no wall-clock cutoff, because an offline buffer produces old but valid rows by design. The flip runs before, and independently of, any session lookup.
 - **The session goes first (geofencer ≥ 0.4.21).** A Production login's event logs, current event and cycles are not pushed until its session has a server id (`current:session.id`). On the realtime path, `EventLogHandler.handle` awaits the session push while the session has no id and sends the log and current event only if that push landed. `CycleHandler` sends a cycle only once its own login has a server session. In the drains, the current login's rows are held while its session has no id. Ended logins are never held: their sessions go through the late-session step first. Non-production sessions carry no server id and are never held. Without this ordering, rows reached the tracker before any session existed to attach them to.
-- **The session and the current event are pushed on the tick, and on every event transition (geofencer ≥ 0.4.9).** The tracker attributes an event log to the session that covers its `start_time`, found through `current-session:{equipment_id}`, and that pointer is repopulated only by `POST /api/session`. The current-event hash goes stale during any outage. `EventLogHandler.handle` pushes the session right after it merges the new event and a fresh `updated_at`. The push is detached from the request and never serialised behind the event-log push. A logout-code event is the exception: its own chain snapshots the session and pushes it with `done_at`.
+- **The session and the current event are pushed on the tick, and on every event transition (geofencer ≥ 0.4.9).** The tracker attributes an event log to the session that covers its `start_time`, found through `current-session:{equipment_id}`, and that pointer is repopulated only by `POST /api/session`. The current-event hash goes stale during any outage. `EventLogHandler.handle` pushes the session right after it merges the new event and a fresh `updated_at`. The push is detached from the request and never serialised behind the event-log push. A logout is the exception: its own chain snapshots the session and pushes it with `done_at`.
+- **A breakdown is a logout (geofencer ≥ 0.4.66).** The cab ends the session on the four logout codes (`SC-S-0027`, `CO-S-0030`, `R-D-0152`, `WO-S-0156`) and on every event whose type contains `BREAKDOWN` (`geofencer: src/helpers/logout-rules.ts (isLogoutEvent)`): the session closes with the breakdown as its `done_reason`, and the unit waits for an operator until the repair. The teardown (`EventLogHandler.handleLogoutEvents`) is local work and is **awaited**: `current:operator` and `current:token` are gone before `POST /api/event-logs` answers, and a failure in the event transition no longer skips it. The upstream session push stays detached. A login's `done_at` is written once: a later logout with nobody logged in (Mark Ready's `WO-S-0156` after a breakdown) does not move it.
 - **Order of push and pull.** The tick pushes before it pulls. The on-connect pass pulls master data **first**, because the cycle drain needs `current:plan`. That makes the rule above load-bearing: whatever the cab owns, it keeps until the server acknowledges it.
 
 ### Event logs
@@ -932,7 +933,7 @@ Both build the body in one place, `geofencer: src/helpers/sync-payloads.ts (toTr
 | `cycle_uuid` | uuidv4 \| null | optional | When a cycle with that `uuid` exists, the tracker fills `cycle_id`; the cycle's create and update back-fill it too. |
 | `operator` | string (≥ 3 chars) \| null | optional | |
 | `operator_id` | integer ≥ 1 \| null | optional | |
-| `current_hour_meter` | number \| null | optional | The hour meter the operator typed with the activity (geofencer ≥ 0.4.62), from the local `hour_meter`. Stored in `event_logs.current_hour_meter`; zero or negative is stored as `null`, never refused. The Platform's breakdown record takes it (§7 "Shared Postgres"). Stripped by an older tracker. |
+| `current_hour_meter` | number \| null | optional | The hour meter the operator typed with the activity (geofencer ≥ 0.4.62), from the local `hour_meter`. On a breakdown or logout with nothing typed, the device's fresh reading (`hour-meter:state`, ≤ 30 s, §4) instead (geofencer ≥ 0.4.66, `logoutHourMeter`); every push of the row carries it, the `PATCH` of an amended log included. Stored in `event_logs.current_hour_meter`; zero or negative is stored as `null`, never refused. The Platform's breakdown record takes it (§7 "Shared Postgres"). Stripped by an older tracker. A pulled server row keeps its `current_hour_meter` on the cab (≥ 0.4.66), so the cab's later push does not write `null` over it. |
 
 **Tracker side** (`microservice.tracker: src/utils/routes/EventLogUtil.ts (createEventLog)`):
 
@@ -1060,7 +1061,7 @@ Every event log a **truck** reports re-syncs its session with its mine plan. Tha
 
 The body is the whole cached `current:session` blob. It carries undeclared extras (`token`, `last_updated`, `login_history_id`), and on the non-production path it is built from the current event and the shift. Two fields are overridden on the way out:
 
-- `end_hour_meter` comes from the current login's `end_hm`.
+- `end_hour_meter` comes from the current login's `end_hm`. A logout (a breakdown included) fills `end_hm` from the logout event's hour meter before the closing session is pushed or queued as a late session, when the login has none yet (geofencer ≥ 0.4.66).
 - `updated_at` is shifted into the tracker's clock domain (below).
 
 The tracker therefore **merges** the blob rather than applying it wholesale.
@@ -1284,7 +1285,8 @@ A finished cycle often reaches the server with phase columns the cab never stamp
 #### Cycle finish and acknowledgement stamps (geofencer ≥ 0.4.14)
 
 - **A logout finishes the open cycle on every logout code,** including Recharging (`R-D-0152`, a DELAY-typed event). The cab stamps `finish_time` and `travelling` with the logout's `start_time`, releases `current:cycle`, and sends **one** `PATCH /api/cycles/:id`, or a `POST` when the cycle was never pushed.
-- **Cycles left open by an older unit are closed on the next drain (≥ 0.4.16).** A cycle with no `finish_time` whose login has ended is finished at that logout time, keeping `travelling` if it was pressed, and is pushed like any edited row (`DataUtils.closeOrphanedCycles`). Cycles of a login in progress, and cycles with no login history, are never touched.
+- **A breakdown finishes it only when complete (geofencer ≥ 0.4.66).** A breakdown is a logout (§5 "Offline-first rules on this surface"), but it finishes the open cycle, as above, only when `arrived_at_load`, `start_loading`, `finish_loading`, `hauling`, `arrived_at_dump`, `start_dumping`, `finish_dumping` and `travelling` are all set (`isCycleComplete`). An incomplete cycle is **held** over the repair: `cycle:held` names it, `current:cycle` loses its TTL, and nothing is pushed. Wait Operator (`WO-S-0156`, Mark Ready or the Platform's return to service) does not finish a held cycle; the next `arrived_at_load` or any other logout code does, and every finish clears `cycle:held` (`geofencer: src/helpers/logout-rules.ts (cycleExitAction)`).
+- **Cycles left open by an older unit are closed on the next drain (≥ 0.4.16).** A cycle with no `finish_time` whose login has ended is finished at that logout time, keeping `travelling` if it was pressed, and is pushed like any edited row (`DataUtils.closeOrphanedCycles`). Cycles of a login in progress, and cycles with no login history, are never touched. Nor is the cycle a breakdown holds while it is still `current:cycle` (≥ 0.4.66); a `cycle:held` whose cycle is no longer current is dropped, and that cycle is closed here like any other.
 - **Arrival rules.** An `arrived_at_load` while a cycle is open closes that cycle and starts the next one once the open cycle has progressed past its own arrival. An arrival on a cycle that has only `arrived_at_load` is a repeat press.
 - **A `current:cycle` that names no cycle row is released (≥ 0.4.29).** The next transition logs a warning, deletes the key and carries on as if no cycle were open. `current:cycle` is cab-local, with a 4 h TTL refreshed on every update (`REDIS_KEY_HALF_LIFETIME`).
 - **Acknowledgement.** Every acknowledged push, PATCH included, goes through `markSynced`, which stamps `synced_at` when the echo hash equals the local hash. Rows then leave the drain's SQL candidate set once the tracker has confirmed them; the `sync_hash` comparison stays the final word.
@@ -1630,7 +1632,7 @@ The ack is `{ status: 200, data }` or `{ status, errors: [{ msg }] }`. The check
 | 200 | done: `{ "logged_out": true, "session_id" }` / `{ "applied": [fields] }` |
 | 500 | it failed on the cab |
 
-- **`session:end`** opens the event through the normal chain (the running log closes and the event becomes `current:event`). It then runs the cab's own logout (`handleLogoutEvents`) for **any** code, not only `LOGOUT_EVENT_CODES`, and deletes `current:token` / `current:operator` before acking. geofencer ≥ 0.4.63 first records a fresh device hour-meter reading (`hour-meter:state`, §4) as the login's end hour meter, so a forced logout carries one.
+- **`session:end`** opens the event through the normal chain (the running log closes and the event becomes `current:event`). It then runs the cab's own logout (`handleLogoutEvents`) for **any** code, once: the chain runs it itself for a logout code or a breakdown (geofencer ≥ 0.4.66), so it is not run again for those. It deletes `current:token` / `current:operator` before acking. geofencer ≥ 0.4.63 first records a fresh device hour-meter reading (`hour-meter:state`, §4) as the login's end hour meter, so a forced logout carries one.
 - **Who sends `session:end`.** A dispatcher's End session (`cause: "dispatch"`, any event), and the Platform itself when the operator logs in on another unit (`cause: "login-elsewhere"`, always `WO-S-0156` Wait Operator; §6 "Operator login"). Both mark the closed session `updated_by: "Dispatch: end session"`, so a cab that missed the command logs out on its next sync either way.
 - **`session:override`** merges only the plan-session fields (`PLAN_SESSION_FIELDS` without `updated_at`): excavator, loading point, materials/blocks, material, dumping point and cell, block, foreman. It re-stamps `updated_at`, so the cab's next session push carries the change, and emits local `session:update`.
 - **Offline.** A cab that missed `session:end` logs out on its next session sync (§ What the cab does with the answer). A missed `session:override` is not replayed.
@@ -2688,6 +2690,23 @@ Each section ends with the rules particular to its surface; these hold for all o
 ## 10. Changelog
 
 Newest first. Every change to this file adds an entry here and bumps the marker under the title (§0).
+
+### 1.10.0 — 2026-12-05
+
+**Added: a breakdown is a logout, and it finishes only a complete cycle.** No field changes meaning; a cab ≥ 0.4.66 ends more sessions, and ends them at once.
+
+- §5 "Offline-first rules on this surface": a breakdown-typed event ends the session like the four logout codes; the cab's teardown is awaited, so the operator is gone before `POST /api/event-logs` answers, and a failed event transition no longer skips it; a login's `done_at` is written once.
+- §5 "Event-log creation": `current_hour_meter` on a breakdown or logout falls back to the device's fresh reading; every push carries it; a pulled server row keeps it.
+- §5 "Session sync": a logout fills the login's `end_hm` from its event's hour meter before the closing push.
+- §5 "Cycle finish and acknowledgement stamps": a breakdown finishes the open cycle only when all eight phase timestamps are set, and otherwise holds it (`cycle:held`) until the next arrival or another logout code; Wait Operator does not finish a held cycle; the orphan drain leaves it alone.
+- §5 "Session commands": `session:end` with a breakdown runs the teardown once.
+
+Affects:
+- **geofencer 0.4.66:** all of the above;
+- **the Platform:** none — return to service already closes a session that is still open, and the breakdown record already reads `current_hour_meter`;
+- **microservice.tracker, microservice.hm, microservice.gps:** mirror only.
+
+The in-cab UI side (a breakdown lands on the login screen) is GRIDLOCK_CONTRACT 1.6.0.
 
 ### 1.9.0 — 2026-11-25
 
