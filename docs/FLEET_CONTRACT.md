@@ -1,6 +1,6 @@
 # Fleet wire contract
 
-<!-- fleet-contract:version 1.10.0 -->
+<!-- fleet-contract:version 1.11.0 -->
 
 The single source of truth for every wire surface between the five services that carry a vehicle's data from the cab to the Platform: GPS fixes, hour-meter readings, geofence crossings, event logs, sessions, cycles, master data and the commands that flow back.
 
@@ -981,6 +981,7 @@ Server-created event logs carry `uuid = null`, so the unit has no copy of them. 
 
 - **404** when `settings:shifts` is not cached on the tracker's Redis, or when no shift covers now. **Ops: keep `settings:shifts` seeded on the tracker's Redis instance.**
 - **What the cab does with the answer.** Each row is inserted into the local `EventLog` keyed by `synced_id = row.id`, so re-pulls are idempotent. The sync hash is pre-stamped, so the row is never pushed back. A `WO-S-0156` row is stored like any other (§ `equipment:ready`).
+- **What is left out (tracker ≥ the release with this contract).** Rows whose `created_by` ends with `(from GPS track)` — the event logs the Platform's Consolidate from tracks writes for a lap the geofencer missed, and the copies it cuts from logs around it (FMS-Backend `FROM_TRACKS_CREATED_BY_SUFFIX`) — are not returned: history a dispatcher rebuilt is the Platform's alone and never lands on the cab (`microservice.tracker: src/helpers/unsynced-event-logs.ts`, `created_by IS NULL OR created_by NOT LIKE '% (from GPS track)'`). A row with no `created_by` is still returned. Logs that consolidation changes rather than writes — kept, moved or retimed cab rows — keep their own `uuid`, so they were never in this pull and `GET /api/reconcile`'s digest is untouched; a server row the cab pulled before it was changed stays on the cab as pulled (the pull inserts once).
 
 #### Current event — `PATCH` / `GET` `/api/event-logs/current/:id` (geofencer ⇄ tracker)
 
@@ -1844,7 +1845,7 @@ The Platform publishes a whole `mine_equipments` row on the bus channel `equipme
 
 - **Delivery.** Each worker emits it to `equipment:{uuid}.socket_id`. **When no socket id is on record, it is broadcast to every connected cab** (`io.emit`). A row without `uuid` is dropped.
 - **Retired trigger.** The old `POST /api/equipment` with `status: "Ready"` no longer triggers anything. That route is retired: it answers `{"data":"OK","status":true,"retired":true}`, checks `x-equipment-uuid` only, and geofencer does not call it.
-- **No consumer.** As of geofencer ≥ 0.4.4 the cab has **no `equipment:ready` subscriber**. The Platform's `WO-S-0156` / `created_by = "System (return to service)"` event log is stored by the un-synced pull like any other server-created row. It no longer ends the local session, and it no longer sets `equipment:details.status` or the local `Equipment` row to `Ready`. `created_by` is not part of this contract on the geofencer side.
+- **No consumer.** As of geofencer ≥ 0.4.4 the cab has **no `equipment:ready` subscriber**. The Platform's `WO-S-0156` / `created_by = "System (return to service)"` event log is stored by the un-synced pull like any other server-created row. It no longer ends the local session, and it no longer sets `equipment:details.status` or the local `Equipment` row to `Ready`. `created_by` is not part of this contract on the geofencer side; the tracker's un-synced pull reads one suffix of it (§ "Un-synced event logs").
 - **What replaces it.** Returning a unit to service is a deliberate in-cab action: `POST /api/equipment/ready` on the cab (Platform ⇄ geofencer / gridlock sections). It sets the status to `Ready`, opens the wait-operator event and logs the operator out. Nothing server-side can evict a driver from the cab.
 
 > ⚠️ DEFECT: the broadcast fallback is still live, and the tracker's code comment still claims that a cab-side `handleEquipmentReady` filters on `equipment_uuid`. That consumer no longer exists. Any future consumer must filter on `equipment_uuid`, or one dispatcher's click reaches the whole fleet.
@@ -2464,8 +2465,8 @@ The keyspace the two share sits on the Platform's `REDIS_URL` client, not on its
 
 | Table | Written by | Read by | Notes |
 |---|---|---|---|
-| `mine_cycle` | tracker (`POST` / `PATCH /api/cycles` from cabs, `Cycle` model); Platform (its own routes and jobs, including the estimates of empty phase columns, §5 "Estimated phase timestamps") | both | Platform schema. Tracker writes publish `cycle:*`. Every write passes the Platform's `webhook_capture` trigger (above). `interpolated_timestamps` is Platform-only: the tracker's model does not declare it, so its writes leave it alone |
-| `event_logs` | tracker (`POST /api/event-logs`, `PATCH /api/event-logs/:id`, the `cycle_uuid` → `cycle_id` backfill); Platform (dispatcher edits, session end, shift-start sweep, return to service, and `breakdown_log_id` on breakdown logs) | both | Platform schema. Tracker writes publish `event-log:*`. Every write passes the Platform's `webhook_capture` trigger (above). The Platform links each breakdown log to its maintenance record in the Platform-only `equipment_breakdown_logs`, opening one per episode, with the log's `current_hour_meter` (`FMS-Backend: src/helpers/breakdown-record.ts`): it touches only `breakdown_log_id`, never `updated_at` |
+| `mine_cycle` | tracker (`POST` / `PATCH /api/cycles` from cabs, `Cycle` model); Platform (its own routes and jobs, including the estimates of empty phase columns, §5 "Estimated phase timestamps", and Consolidate from tracks: its cycles, and a recorded cycle's phase times moved with its retimed logs — never an open cycle, which the cab writes back whole) | both | Platform schema. Tracker writes publish `cycle:*`. Every write passes the Platform's `webhook_capture` trigger (above). `interpolated_timestamps` is Platform-only: the tracker's model does not declare it, so its writes leave it alone |
+| `event_logs` | tracker (`POST /api/event-logs`, `PATCH /api/event-logs/:id`, the `cycle_uuid` → `cycle_id` backfill); Platform (dispatcher edits, session end, shift-start sweep, return to service, `breakdown_log_id` on breakdown logs, and Consolidate from tracks — rows it writes are `uuid` NULL with `created_by` ending `(from GPS track)`, which the un-synced pull leaves out) | both | Platform schema. Tracker writes publish `event-log:*`. Every write passes the Platform's `webhook_capture` trigger (above). The Platform links each breakdown log to its maintenance record in the Platform-only `equipment_breakdown_logs`, opening one per episode, with the log's `current_hour_meter` (`FMS-Backend: src/helpers/breakdown-record.ts`): it touches only `breakdown_log_id`, never `updated_at` |
 | `sessions` | tracker (`POST /api/session`, `POST /api/session/late`, the plan re-sync on each event log, the current-event follow); Platform (login, shift-change close, session end and override, prestart hour meter) | both | Platform schema. Tracker writes publish `session:*`, which nobody hears (see the channels) |
 | `engine_starts` | tracker (`EngineStart.bulkCreate`, `ON CONFLICT DO NOTHING` on `reading_uuid`) | Platform (`GET /api/v2/engine-start`) | Platform schema (`FMS-Backend: src/db/migrations/20261013090000-engine-starts.js`); the two models are field-for-field the same |
 | `mine_equipments` | Platform; tracker sets `status = 'Breakdown'` on a breakdown event log (`microservice.tracker: src/utils/routes/EventLogUtil.ts`), a static update that fires no hooks | both | Platform schema |
@@ -2690,6 +2691,19 @@ Each section ends with the rules particular to its surface; these hold for all o
 ## 10. Changelog
 
 Newest first. Every change to this file adds an entry here and bumps the marker under the title (§0).
+
+### 1.11.0 — 2026-12-14
+
+**Added: history a dispatcher rebuilt stays off the cab.** No field changes meaning; the cab simply stops receiving rows it never had.
+
+- §5 "Un-synced event logs": rows with `created_by` ending `(from GPS track)` — what the Platform's Consolidate from tracks writes — are no longer returned; a NULL `created_by` still is. Kept, moved and retimed cab rows keep their `uuid`, so the reconcile digest is unchanged.
+- §5 "Event-log creation" (`equipment:ready` note): the pull reads that one suffix of `created_by`.
+- §7 "Shared Postgres": `event_logs` and `mine_cycle` name what Consolidate from tracks writes, including a recorded cycle's phase times following its retimed logs (never an open cycle).
+
+Affects:
+- **microservice.tracker:** the un-synced pull's filter (`src/helpers/unsynced-event-logs.ts`);
+- **the Platform:** signs those rows with the suffix (`FROM_TRACKS_CREATED_BY_SUFFIX`), as it already did;
+- **geofencer, microservice.hm, microservice.gps:** mirror only.
 
 ### 1.10.0 — 2026-12-05
 
