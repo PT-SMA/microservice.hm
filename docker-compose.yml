@@ -4,9 +4,10 @@ services:
     image: ${ADDRESS:-localhost:5080}/microservice.hm:${TAG:-latest}
     # wt61-driver and Redis listen on the host's loopback
     network_mode: host
-    # each can be overridden from the shell or .env
+    # set HM_IMU_SOURCE, HM_PORT and HM_WT61_URL in the shell or .env; the names
+    # differ because podman-compose 1.3.0 leaves an unset ${X:-default} for X literal
     environment:
-      HOUR_METER_IMU_SOURCE: ${HOUR_METER_IMU_SOURCE:-hm}
-      HOUR_METER_PORT: ${HOUR_METER_PORT:-/dev/ttyUSB0}
+      HOUR_METER_IMU_SOURCE: ${HM_IMU_SOURCE:-hm}
+      HOUR_METER_PORT: ${HM_PORT:-/dev/ttyUSB0}
       # empty: the service's default, tcp://127.0.0.1:6699
-      WT61_URL: ${WT61_URL:-}
+      WT61_URL: ${HM_WT61_URL:-}
