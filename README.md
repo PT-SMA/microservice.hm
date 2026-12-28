@@ -215,12 +215,13 @@ microservice-hm:
 - **The WT61 needs host networking too**: wt61-driver listens on the host's
   loopback, which a bridged container cannot reach.
 
-This repo's `docker-compose.yml` uses host networking and takes
-`HOUR_METER_IMU_SOURCE`, `HOUR_METER_PORT` and `WT61_URL` from the shell or
-`.env`. It passes no device in: add `devices:` for a serial `HOUR_METER_PORT`.
+This repo's `docker-compose.yml` uses host networking and takes `HM_IMU_SOURCE`,
+`HM_PORT` and `HM_WT61_URL` from the shell or `.env`, for
+`HOUR_METER_IMU_SOURCE`, `HOUR_METER_PORT` and `WT61_URL`. It passes no device
+in: add `devices:` for a serial `HM_PORT`.
 
 ```bash
-HOUR_METER_IMU_SOURCE=wit HOUR_METER_PORT=tcp://127.0.0.1:5555 docker compose up -d
+HM_IMU_SOURCE=wit HM_PORT=tcp://127.0.0.1:5555 docker compose up -d
 ```
 
 ## Trying it without a device
