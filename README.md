@@ -212,6 +212,16 @@ microservice-hm:
   as a systemd unit — with `HOUR_METER_PORT=tcp://127.0.0.1:5555` and no device
   in the container at all.
 - `docker stop` sends SIGTERM; the service closes the port before exiting.
+- **The WT61 needs host networking too**: wt61-driver listens on the host's
+  loopback, which a bridged container cannot reach.
+
+This repo's `docker-compose.yml` uses host networking and takes
+`HOUR_METER_IMU_SOURCE`, `HOUR_METER_PORT` and `WT61_URL` from the shell or
+`.env`. It passes no device in: add `devices:` for a serial `HOUR_METER_PORT`.
+
+```bash
+HOUR_METER_IMU_SOURCE=wit HOUR_METER_PORT=tcp://127.0.0.1:5555 docker compose up -d
+```
 
 ## Trying it without a device
 

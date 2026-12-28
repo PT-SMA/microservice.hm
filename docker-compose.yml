@@ -2,3 +2,11 @@ services:
   tracker:
     build: .
     image: ${ADDRESS:-localhost:5080}/microservice.hm:${TAG:-latest}
+    # wt61-driver and Redis listen on the host's loopback
+    network_mode: host
+    # each can be overridden from the shell or .env
+    environment:
+      HOUR_METER_IMU_SOURCE: ${HOUR_METER_IMU_SOURCE:-hm}
+      HOUR_METER_PORT: ${HOUR_METER_PORT:-/dev/ttyUSB0}
+      # empty: the service's default, tcp://127.0.0.1:6699
+      WT61_URL: ${WT61_URL:-}
