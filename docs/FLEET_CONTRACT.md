@@ -1,6 +1,6 @@
 # Fleet wire contract
 
-<!-- fleet-contract:version 1.11.0 -->
+<!-- fleet-contract:version 1.13.0 -->
 
 The single source of truth for every wire surface between the five services that carry a vehicle's data from the cab to the Platform: GPS fixes, hour-meter readings, geofence crossings, event logs, sessions, cycles, master data and the commands that flow back.
 
@@ -981,7 +981,8 @@ Server-created event logs carry `uuid = null`, so the unit has no copy of them. 
 
 - **404** when `settings:shifts` is not cached on the tracker's Redis, or when no shift covers now. **Ops: keep `settings:shifts` seeded on the tracker's Redis instance.**
 - **What the cab does with the answer.** Each row is inserted into the local `EventLog` keyed by `synced_id = row.id`, so re-pulls are idempotent. The sync hash is pre-stamped, so the row is never pushed back. A `WO-S-0156` row is stored like any other (§ `equipment:ready`).
-- **What is left out (tracker ≥ the release with this contract).** Rows whose `created_by` ends with `(from GPS track)` — the event logs the Platform's Consolidate from tracks writes for a lap the geofencer missed, and the copies it cuts from logs around it (FMS-Backend `FROM_TRACKS_CREATED_BY_SUFFIX`) — are not returned: history a dispatcher rebuilt is the Platform's alone and never lands on the cab (`microservice.tracker: src/helpers/unsynced-event-logs.ts`, `created_by IS NULL OR created_by NOT LIKE '% (from GPS track)'`). A row with no `created_by` is still returned. Logs that consolidation changes rather than writes — kept, moved or retimed cab rows — keep their own `uuid`, so they were never in this pull and `GET /api/reconcile`'s digest is untouched; a server row the cab pulled before it was changed stays on the cab as pulled (the pull inserts once).
+- **What is left out (tracker ≥ the release with this contract).** Rows whose `created_by` ends with `(from GPS track)` — the event logs the Platform's Consolidate from tracks writes for a lap the geofencer missed, and the copies it cuts from logs around it (FMS-Backend `FROM_TRACKS_CREATED_BY_SUFFIX`) — are not returned: history a dispatcher rebuilt is the Platform's alone and never lands on the cab (`microservice.tracker: src/helpers/unsynced-event-logs.ts`, `created_by IS NULL OR created_by NOT LIKE '% (from GPS track)'`). A row with no `created_by` is still returned. Logs that consolidation changes rather than writes — kept, swapped, cut, moved or retimed cab rows — keep their own `uuid`, so they were never in this pull and `GET /api/reconcile`'s digest is untouched; a server row the cab pulled before it was changed stays on the cab as pulled (the pull inserts once).
+- **A cab row consolidation cut or swapped (FLEET ≥ 1.13.0).** A dispatcher may answer a log in a missed lap's way by **cutting it around the lap** — the Platform row's `start` moves to the lap's end and its cycle link is cleared, or a row wholly inside the lap is soft-deleted — or by **swapping its event** (`event_id`, `event_code`, `event_description`, `event_status`), kept in the lap with its times. Both change the Platform's row only: nothing is sent to the unit, and its local copy keeps its own start and event. A cut row the cab still has running keeps its id and its null `end`, so the cab's close (`PATCH /api/event-logs/:id {"end_time"}`, above) lands on it after the lap. A cut row that was soft-deleted answers that PATCH with 404, as for any deleted row. FMS-Backend `src/helpers/cycle-from-tracks.ts` (`describeBlocking`, `resolveBlockingLogs`).
 
 #### Current event — `PATCH` / `GET` `/api/event-logs/current/:id` (geofencer ⇄ tracker)
 
@@ -2050,7 +2051,7 @@ The `request` interceptor sets these on every call to the Platform (`geofencer: 
 | Dataset | Platform endpoint | Platform answers (`data`) | Stored on the cab |
 |---|---|---|---|
 | `equipment` | `GET /api/apps/equipments` | `mine_equipments` rows of category `Grader`, `Compactor`, `Truck`, `Excavator`, `Dozer`, timestamps excluded; an `Excavator`'s `extra_props` may carry `departure_radius` and `loading_radius` (below) | SQLite `Equipment`, find-or-create on `svr_id`; an existing row gets `status` and `tonnage`, and (geofencer ≥ 0.4.65) every row gets `departure_radius` / `loading_radius` from `extra_props`, null when unset. The unit's own `status` also goes to `equipment:details.status`, unless the cab holds a breakdown the tracker has not stored yet (`geofencer: src/helpers/status-ownership.ts (serverStatusMayOverwrite)`) |
-| `locations` | `GET /api/apps/locations` | every `mine_locations` row, deactivated ones included (`active: false`), timestamps excluded; `properties` may carry `auto_event` and `site_type` (below) | SQLite `Location`, upsert on `svr_id`, `active` included (geofencer ≥ 0.4.63); Point geometries geo-added to `locations:{kebab(category)}` with the location `code` as member; geo members and SQLite rows the payload no longer lists are removed; an empty payload removes nothing. `Geo Fence` polygons with an `auto_event` are evaluated for geofence automatic events, and those with a `site_type` are loading or dumping sites for the auto-cycle (geofencer ≥ 0.4.64) (below) |
+| `locations` | `GET /api/apps/locations` | every `mine_locations` row, deactivated ones included (`active: false`), timestamps excluded; `properties` may carry `auto_event` and `site_type` (below), and `ends_cycle`, which is the Platform's and is ignored by the cab | SQLite `Location`, upsert on `svr_id`, `active` included (geofencer ≥ 0.4.63); Point geometries geo-added to `locations:{kebab(category)}` with the location `code` as member; geo members and SQLite rows the payload no longer lists are removed; an empty payload removes nothing. `Geo Fence` polygons with an `auto_event` are evaluated for geofence automatic events, and those with a `site_type` are loading or dumping sites for the auto-cycle (geofencer ≥ 0.4.64) (below) |
 | `geofence-tuning` | `GET /api/apps/geofences` | below | the in-memory `GeofenceTuningStore`, persisted to RedisJSON `settings:geofence` |
 | `events` | `GET /api/apps/events` (no `type` query) | `mine_event` rows with a non-empty `type` | SQLite `Event`, find-or-create on (`svr_id`, `code`) |
 | `operators` | `GET /api/apps/users` | every `users` row of type `Operator` or `Administrator`, every column including the bcrypt `password` | SQLite `Operator` — the local name for these users (ECO-12) — find-or-create on (`svr_id`, `oracle_number`); the hash serves the offline login |
@@ -2129,6 +2130,18 @@ It is a plain property, written with the location (v1 and v2 location writes; `n
 | Hauling, with no travel direction: out past `loading_radius` | out past the same exit from a loading polygon |
 
 Loading and Dumping (a reverse ending in a 5 s stop), Hauling and Travelling (moving forward), the dump fallback (a reverse that stops within 90 m of a dump, here 90 m of the polygon's edge), the missed dump and "passing by is not arriving" apply unchanged. The cycle's `actual_loading_location_*` / `actual_dumping_location_*` name the polygon when the truck is inside it (within `polygon_threshold`), and the step's event log carries it as its `location_id` / `location_name`. A polygon whose `active` is `false` drives nothing.
+
+#### End zones — `properties.ends_cycle` on a `Geo Fence` (FLEET ≥ 1.12.0)
+
+A `Geo Fence` polygon may also carry `"ends_cycle": true`: an **end zone** — a park, a workshop. It
+is the Platform's: a truck that enters one after dumping has finished its lap, for the Platform's
+cycle drafts and the dashboard's Consolidate from tracks (FMS-Backend handbook 02 §4,
+`src/modules/track-laps`). **The cab does not read it** — its auto-cycle still finishes a cycle at
+the next arrival or a logout — and serves it on with the rest of `properties`, unchanged. Only
+`true` is stored; `false` or `null` removes it. Like `site_type` it is refused (422) for anything
+but a `Geo Fence` polygon and dropped when the location stops being one, and a polygon has one
+role: a write sending both `ends_cycle` and a `site_type` is a 422, and sending one removes the
+other.
 
 #### Excavator radii — `extra_props.departure_radius` / `loading_radius` on an `Excavator` (FLEET ≥ 1.9.0)
 
@@ -2691,6 +2704,36 @@ Each section ends with the rules particular to its surface; these hold for all o
 ## 10. Changelog
 
 Newest first. Every change to this file adds an entry here and bumps the marker under the title (§0).
+
+### 1.13.0 — 2026-12-18
+
+**Added: cab rows a dispatcher cut or swapped.** No field changes meaning.
+
+- §6 "Un-synced event logs": a dispatcher resolving a missed lap's conflict may **cut** a cab row
+  around the lap (its `start` moves past the lap; a running row keeps running, so the cab's
+  `end_time` PATCH lands after it) or **swap** its event, on the Platform's row only. The cab's
+  copy is not touched.
+- The un-synced pull's `(from GPS track)` filter, described since 1.11.0, is now in the tracker
+  (`src/helpers/unsynced-event-logs.ts`).
+
+Affects:
+- **the Platform:** `POST /v2/cycles/from-tracks` and `POST /v2/cycle-draft/approve` take `cut` and
+  `swap` answers;
+- **microservice.tracker:** the un-synced pull leaves the Platform's `(from GPS track)` rows out;
+- **geofencer, microservice.hm, microservice.gps:** mirror only.
+
+### 1.12.0 — 2026-12-16
+
+**Added: end zones.** No field changes meaning, and no service but the Platform reads the new key.
+
+- §6 "End zones": a `Geo Fence` polygon's `properties` may carry `ends_cycle: true` — where a
+  truck's lap ends for the Platform's cycle drafts and Consolidate from tracks. The cab ignores it;
+  `GET /api/apps/locations` serves it with the rest of `properties`.
+- §6 "Master data" (`locations`): names the key.
+
+Affects:
+- **the Platform:** settles it with `site_type` (`settleSiteType`), reads it in `src/modules/track-laps`;
+- **geofencer, microservice.tracker, microservice.hm, microservice.gps:** mirror only.
 
 ### 1.11.0 — 2026-12-14
 
