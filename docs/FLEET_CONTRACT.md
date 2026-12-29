@@ -1,6 +1,6 @@
 # Fleet wire contract
 
-<!-- fleet-contract:version 1.13.0 -->
+<!-- fleet-contract:version 1.14.0 -->
 
 The single source of truth for every wire surface between the five services that carry a vehicle's data from the cab to the Platform: GPS fixes, hour-meter readings, geofence crossings, event logs, sessions, cycles, master data and the commands that flow back.
 
@@ -454,6 +454,7 @@ The IMU that `HOUR_METER_IMU_SOURCE` selects — the device's own IMU stream (ms
   "gyroDps": { "x": 0.1, "y": -0.1, "z": 0 },        // window mean, °/s
   "angleDeg": { "x": 2.5, "y": -0.48, "z": 33.5 }    // latest attitude
   // "temperatureC": 31.2 — WT61 only
+  // "forwardHeadingDeg": 87.21, "yawDeg": 212.4 — wt61-service only
 }
 ```
 
@@ -468,8 +469,12 @@ The IMU that `HOUR_METER_IMU_SOURCE` selects — the device's own IMU stream (ms
 | `gyroDps` | `{x, y, z}` (°/s) | always | the window's mean, 2 decimals (a WT61 reads exactly 0 below 0.122 °/s) |
 | `angleDeg` | `{x, y, z}` (degrees) | when the source gave an attitude | the latest: x roll, y pitch, z yaw. A WT61's yaw **drifts** (no magnetometer); the hour meter's is present when its frame carried roll, pitch and heading (tags 40–42), z being its magnetic heading |
 | `temperatureC` | number (°C) | WT61 only | the latest |
+| `forwardHeadingDeg` | number (degrees true, 0–360) | wt61-service, while it can be trusted | the vehicle's front: the gyro aligned to the GPS course. The WT61 has no compass |
+| `yawDeg` | number (degrees clockwise, 0–360) | wt61-service, always | the turn angle from an arbitrary zero. Only its changes mean anything, and not across a gap over 1.5 s or a restart |
 
 Means, not samples, so vibration does not alias into the trace; for the raw stream read wt61-driver directly or record with `HOUR_METER_DIRECTION_RECORD`. A publish that fails (Redis down) is dropped, logged once, never queued.
+
+**wt61-service** publishes the same message in microservice.hm's place (`wt61-service: src/imu.rs`), with `source: "wt61"`, at `WT61_PUBLISH_HZ` (default 10, at most 100). It publishes nothing else in this section: no `hour-meter:update`, events, commands or `travel-direction:update`. Only one of the two may run on a unit.
 
 ### Command and reply — `hour-meter:command` / `hour-meter:reply` (geofencer → microservice.hm → geofencer)
 
@@ -581,7 +586,8 @@ The dev console (only with `ENABLE_DEV_API` / `ENABLE_DEV_CONSOLE`, `geofencer: 
 1. **Guards** (`geofencer: src/helpers/hour-meter.ts`) return `null` on anything unusable and never throw — they run on Redis subscription callbacks, where a throw kills the process. `parseHourMeterUpdate` (messages and the hash alike) requires `uuid`, `deviceId`, a parseable `receivedAt`, boolean `timeValid` and `engineRunning` (`"true"`/`"false"` from the hash), finite non-negative `hourMeterS`, `hourMeterH`, `totalizerPulses`, `totalizerUnits` and `statusFlags`, and `statusFlagNames` as an array (or a comma string); optional fields that do not parse are left out, `travelDirectionChangedAt` is kept only with a valid `travelDirection`, and `imuSource` is not kept. `parseHourMeterEvent` requires `uuid`, `deviceId`, `receivedAt`, a finite `eventKind`; `parseTravelDirectionUpdate` requires `uuid`, `changedAt` and both directions; `parseHourMeterReply` requires `requestId` and a known `status`.
 2. **Seed** (`RedisHourMeterHandler.seed`): `HGETALL hour-meter:state` through the same guard, run after subscribing and not awaited — pub/sub dropped everything published while the cab booted, and a seed older than an update that already arrived is ignored.
 3. **Order:** an update whose `receivedAt` is older than the last accepted is dropped (equal is kept); a `travel-direction:update` whose `changedAt` is older than the last is dropped. Each accepted reading is re-emitted in-process (`hour-meter:reading`), each direction change likewise (`hour-meter:direction-changed`).
-4. **Heading → track** (geofencer ≥ 0.4.40): the `track` sent with each GPS fix is `forwardHeadingDeg`, else `headingDeg`, when the latest reading carries one, is fresh (≤ 30 s by `receivedAt`) and `statusFlagNames` has no `magNotCalibrated`; otherwise the GPS course (`boardHeading`, `trackFromHeading`). Magnetic, uncorrected for declination (under 1° on site). From geofencer 0.4.48 the GPS course is turned 180° while the truck reverses, and while it stands where a reverse left it, so `track` is always the truck's front.
+4. **Heading → track** (geofencer ≥ 0.4.40): the `track` sent with each GPS fix is `forwardHeadingDeg`, else `headingDeg`, when the latest reading carries one, is fresh (≤ 30 s by `receivedAt`) and `statusFlagNames` has no `magNotCalibrated`; otherwise the GPS course (`boardHeading`, `trackFromHeading`). Magnetic, uncorrected for declination (under 1° on site). From geofencer 0.4.48 the GPS course is turned 180° while the truck reverses, and while it stands where a reverse left it, so `track` is always the truck's front. From geofencer 0.5.0 a `forwardHeadingDeg` on `hour-meter:imu` at most 2 s old comes before all of these (`frontHeading`).
+   **An excavator with a WT61** (geofencer ≥ 0.5.1, category `Excavator`, a `yawDeg` in the last 30 s; `geofencer: src/helpers/swing.ts`): its `track` is the last one reported, turned by the changes of `yawDeg` — relative, so it drifts, and starts over from a calibrated `headingDeg` when there is one. Its coordinates are frozen and its `speed` is 0 until 5 fixes in a row are more than 15 m away (it relocated). It sends a point at most once a second while it turns (5° or more since the last), one at the final angle, and the 60 s heartbeat when still.
 5. **Engine starts** (geofencer ≥ 0.4.40, `geofencer: src/handlers/EngineStartHandler.ts`): each reading where `engineRunning` goes false → true becomes one row in the cab's local `engine_starts` (hour meter, totalizer, `receivedAt` / `measuredAt`, equipment, login and operator), unique by the reading's `uuid`. The previous state is kept in `hour-meter:engine-running`, so a start while geofencer was down is caught at the boot seed; with no state known the first reading is a baseline. Pushed to microservice.tracker (`POST /api/engine-start`, at most 50 per pass; HM-07) — see §5.
 6. **Motion** (geofencer ≥ 0.4.41, `MotionStateHandler`, `reduceMotion`): from `engineRunning` and `vibRmsMg` (the device sends no speed). Engine off → `engine-off` at once; engine running and `vibRmsMg` ≥ 60 mg for 3 s → `moving`; ≤ 40 mg for 10 s → `idle`; in between, no change; engine on with no vibration measured yet → `unknown`. Thresholds are env-configurable (`MOTION_*`) and not yet calibrated on a real truck. Kept in `hour-meter:motion`, served on `GET /api/states` as `motion`; a stale reading reads `unknown`.
 7. **Travel direction** (geofencer ≥ 0.4.42): `travelDirection` / `travelDirectionChangedAt` from the hash are served on `GET /api/states` as `motion.direction` / `motion.direction_since` — `unknown` when the reading is stale, `null` without them and always `null` on an Excavator (`geofencer: src/routes/states.ts (motionForUi)`).
@@ -2158,8 +2164,9 @@ They are written only by the dashboard's `PUT /api/v2/equipment/:id/loading-radi
 | Step | At an excavator |
 | --- | --- |
 | `arrived_at_load` | inside its `departure_radius` on 2 consecutive fixes, dated to the first |
-| `start_loading` | the reverse that ends in a 5 s stop inside that radius |
-| `hauling` | moving forward; with no travel direction, out past its `loading_radius` (`max(1.25 r, r + 5)`) |
+| queue event | stood still over 1 minute since arriving, inside `departure_radius` and outside `loading_radius`, dated to the stop (geofencer ≥ 0.5.1). Stamps no cycle column. Leaving the excavator goes back to `arrived_at_load` on the same cycle |
+| `start_loading` | inside its `loading_radius` on 2 consecutive fixes, dated to the first (geofencer ≥ 0.5.1). Older cabs, and an excavator without a `loading_radius`: the reverse that ends in a 5 s stop inside `departure_radius` |
+| `hauling` | moving forward, after standing 5 s inside `loading_radius`; else out past its `loading_radius` (`max(1.25 r, r + 5)`) |
 
 "Passing by is not arriving" and the missed dump apply unchanged. When several are in range, the truck's planned excavator (`exca_id` of its mine plan or session) wins. A step taken at an excavator names it in `auto-cycle:update` (`trigger.site` = its hull number, GRIDLOCK_CONTRACT §4) and as the cycle's `actual_exca_*`. An excavator that goes offline or stale stops counting at once, including for a Loading stop; the event log's location is still the nearest location, an excavator not being one.
 
@@ -2174,7 +2181,8 @@ Resolved server-side (`FMS-Backend: src/controllers/GeofenceController.ts (Geofe
       "enter_radius": 20, "exit_radius": 40, "approach_radius": 60, "approach_exit_radius": 75,
       "arrival_dwell_ms": 20000, "min_transition_ms": 3000,
       "nearest_location_radius": 90, "query_window_factor": 1.2,
-      "polygon_threshold": 10
+      "polygon_threshold": 10,
+      "queue_at_loading_event_code": null
     },
     "query_windows": { "Loading Site": 108, "Dumping Site": 90 },
     "locations": [
@@ -2196,6 +2204,8 @@ Resolved server-side (`FMS-Backend: src/controllers/GeofenceController.ts (Geofe
   "status": true
 }
 ```
+
+`queue_at_loading_event_code` (FLEET ≥ 1.14.0; Settings → Geofence) names the event a truck queueing at an excavator gets (§6 "Excavator radii"). `null` or absent: the cab's own, `QAOS&LP-D-0015`, which it also uses when it does not have the named one. The Platform refuses an unknown event, a logout code, the prestart check and a breakdown.
 
 | Field | Type | Presence | Notes |
 |---|---|---|---|
@@ -2704,6 +2714,21 @@ Each section ends with the rules particular to its surface; these hold for all o
 ## 10. Changelog
 
 Newest first. Every change to this file adds an entry here and bumps the marker under the title (§0).
+
+### 1.14.0 — 2026-12-28
+
+**Added: wt61-service, turning excavators, and the queue at an excavator.** No field changes meaning.
+
+- §4 `hour-meter:imu`: optional `forwardHeadingDeg` and `yawDeg`, from wt61-service; both drive `track` ("Heading → track").
+- §6 "Excavator radii": the queue event, and Loading on entering `loading_radius` instead of after a reverse and stop.
+- §6 "Geofence tuning": optional `defaults.queue_at_loading_event_code`.
+
+Affects:
+- **the Platform:** stores and serves the queue event code;
+- **geofencer 0.5.1:** all of the above;
+- **microservice.tracker, microservice.hm, microservice.gps:** mirror only. An excavator's turning reaches the tracker as ordinary points at unchanged coordinates.
+
+Release order: any. An older cab ignores the new keys; an older Platform sends none and the cab uses its default.
 
 ### 1.13.0 — 2026-12-18
 
